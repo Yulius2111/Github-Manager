@@ -60,11 +60,11 @@ fun ago(now: Long, t: Long): String {
 fun dur(sec: Long): String { val s = maxOf(0L, sec); return if (s >= 60) "${s / 60}m ${s % 60}s" else "${s}s" }
 
 @Composable
-fun ProgressPanel(p: Prog?) {
+fun ProgressPanel(p: Prog?, eta: Boolean = false) {
     if (p == null) return
     val frac = if (p.total == 0L) 0f else (p.done.toFloat() / p.total).coerceIn(0f, 1f)
     Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        Text("${p.name} • ${fmtSpeed(p.speed)}", fontSize = 11.sp, maxLines = 1)
+        Text("${p.name} • ${fmtSpeed(p.speed)}" + (if (eta && p.speed > 0) " • sisa ${dur(((p.total - p.done) / p.speed).toLong())}" else ""), fontSize = 11.sp, maxLines = 1)
         Box(Modifier.fillMaxWidth().height(26.dp)) {
             LinearProgressIndicator(progress = { frac }, modifier = Modifier.fillMaxSize(),
                 color = Color(0xFF06B025), trackColor = Color(0xFFDDDDDD))
@@ -85,6 +85,10 @@ fun RepoScreen(api: Api, r: Repo, ctx: Context, prefs: SharedPreferences, onBack
     var pickMode by remember { mutableStateOf("up") }
     var upDir by remember { mutableStateOf("") }
     var prog by remember { mutableStateOf<Prog?>(null) }
+    var relTag by remember { mutableStateOf("v1.0") }
+    var rels by remember { mutableStateOf(listOf<Rel>()) }
+    var relProg by remember { mutableStateOf<Prog?>(null) }
+    var relBusy by remember { mutableStateOf(false) }
     var sel by remember { mutableStateOf(setOf<String>()) }
     var ren by remember { mutableStateOf(false) }
     var del by remember { mutableStateOf(false) }
@@ -152,6 +156,10 @@ fun RepoScreen(api: Api, r: Repo, ctx: Context, prefs: SharedPreferences, onBack
         try { items = withContext(Dispatchers.IO) { api.list(r, path) } } catch (e: Exception) { msg = e.message ?: "Gagal" }
     }
 
+    LaunchedEffect(tab, tick) {
+        if (tab == 2) try { rels = withContext(Dispatchers.IO) { api.releases(r) } } catch (e: Exception) { msg = e.message ?: "Gagal" }
+    }
+
     // polling run Actions tiap 10 detik (selama repo terbuka)
     LaunchedEffect(key) {
         while (true) {
@@ -178,23 +186,39 @@ fun RepoScreen(api: Api, r: Repo, ctx: Context, prefs: SharedPreferences, onBack
     if (pick) {
         Picker(if (pickMode == "wf") "Pilih" else "Upload", { pick = false }) { files ->
             pick = false
-            if (pickMode == "wf") {
-                val f = files.firstOrNull { it.first.endsWith(".yml") || it.first.endsWith(".yaml") }
-                if (f == null) msg = "Pilih file .yml atau .yaml"
-                else {
-                    val t = f.second.readText(); pin = t
-                    prefs.edit().putString("pin", t).apply(); msg = "Workflow pin diganti dari ${f.first}"
+            when (pickMode) {
+                "wf" -> {
+                    val f = files.firstOrNull { it.first.endsWith(".yml") || it.first.endsWith(".yaml") }
+                    if (f == null) msg = "Pilih file .yml atau .yaml"
+                    else {
+                        val t = f.second.readText(); pin = t
+                        prefs.edit().putString("pin", t).apply(); msg = "Workflow pin diganti dari ${f.first}"
+                    }
                 }
-            } else sc.launch {
-                try {
-                    withContext(Dispatchers.IO) { api.upload(r, upDir, files, "Upload via GitHub Manager") { prog = it } }
-                    msg = "Upload selesai"; tick++
-                } catch (e: Exception) { msg = e.message ?: "Gagal" }
+                "rel" -> {
+                    val fl = files.filter { !it.first.contains('/') }.map { it.second }
+                    if (fl.isEmpty()) msg = "Pilih file (bukan folder)"
+                    else sc.launch {
+                        relBusy = true; RelUp.cancel = false
+                        try {
+                            withContext(Dispatchers.IO) { api.uploadToRelease(r, relTag.trim(), fl) { relProg = it } }
+                            msg = "Upload ke Release selesai"; tick++
+                        } catch (e: DlCancelled) { msg = "Upload dibatalkan"; relProg = null }
+                        catch (e: Exception) { msg = e.message ?: "Gagal" }
+                        relBusy = false
+                    }
+                }
+                else -> sc.launch {
+                    try {
+                        withContext(Dispatchers.IO) { api.upload(r, upDir, files, "Upload via GitHub Manager") { prog = it } }
+                        msg = "Upload selesai"; tick++
+                    } catch (e: Exception) { msg = e.message ?: "Gagal" }
+                }
             }
         }
     } else Column(Modifier.fillMaxSize()) {
-        TabRow(selectedTabIndex = tab) {
-            listOf("File", "Upload", "Workflow", "Action").forEachIndexed { i, t ->
+        ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
+            listOf("File", "Upload", "Release", "Workflow", "Action").forEachIndexed { i, t ->
                 Tab(tab == i, { tab = i }, text = { Text(t, fontSize = 13.sp, maxLines = 1) })
             }
         }
@@ -245,7 +269,34 @@ fun RepoScreen(api: Api, r: Repo, ctx: Context, prefs: SharedPreferences, onBack
                 if (msg.isNotEmpty()) Text(msg, fontSize = 12.sp)
                 ProgressPanel(prog)
             }
-            2 -> WorkflowTab(api, r, target, { target = it }, pin, { pin = it; prefs.edit().putString("pin", it).apply() },
+            2 -> Column(Modifier.fillMaxSize().padding(12.dp)) {
+                Text("Upload ke Release", style = MaterialTheme.typography.titleMedium)
+                OutlinedTextField(relTag, { relTag = it }, Modifier.fillMaxWidth(),
+                    label = { Text("Tag release (baru atau yang sudah ada)") }, singleLine = true)
+                Text(if (rels.any { it.tag == relTag.trim() }) "Akan ditambahkan ke release yang sudah ada" else "Release baru akan dibuat",
+                    fontSize = 12.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Button({ startPick("rel", "") }, Modifier.weight(1f), enabled = relTag.isNotBlank() && !relBusy) {
+                        Text("Pilih file → upload")
+                    }
+                    if (relBusy) {
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton({ RelUp.cancel = true }) { Text("Batal") }
+                    }
+                }
+                Text("Ketuk release di bawah untuk memakai tagnya. Nama file kembar otomatis diberi -1, -2.", fontSize = 12.sp)
+                LazyColumn(Modifier.weight(1f)) {
+                    items(rels, key = { it.id }) { x ->
+                        Text("🏷 " + x.tag, fontSize = 18.sp,
+                            modifier = Modifier.fillMaxWidth().background(if (x.tag == relTag.trim()) Green else Color.Transparent)
+                                .clickable { relTag = x.tag }.padding(16.dp))
+                    }
+                }
+                if (msg.isNotEmpty()) Text(msg, fontSize = 12.sp)
+                ProgressPanel(relProg, eta = true)
+            }
+            3 -> WorkflowTab(api, r, target, { target = it }, pin, { pin = it; prefs.edit().putString("pin", it).apply() },
                 { pickMode = "wf"; pick = true },
                 { prefs.edit().remove("pin").apply(); pin = loadPin(ctx, prefs) }, msg) { msg = it }
             else -> ActionTab(prefs, ctx, runs, msg, apk, { key++ },

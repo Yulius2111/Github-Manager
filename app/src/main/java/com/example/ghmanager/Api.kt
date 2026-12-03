@@ -29,6 +29,27 @@ fun withName(yml: String, name: String): String {
     return if (re.containsMatchIn(yml)) re.replaceFirst(yml, Regex.escapeReplacement(line)) else line + "\n" + yml
 }
 
+data class Rel(val id: Long, val tag: String, val name: String)
+
+object RelUp { @Volatile var cancel = false }
+
+class FileBody(private val f: File, private val onBytes: (Long) -> Unit) : RequestBody() {
+    override fun contentType() = "application/octet-stream".toMediaType()
+    override fun contentLength() = f.length()
+    override fun writeTo(sink: BufferedSink) {
+        f.inputStream().use { i ->
+            val buf = ByteArray(65536)
+            var total = 0L
+            while (true) {
+                if (RelUp.cancel) throw java.io.IOException("Dibatalkan")
+                val n = i.read(buf)
+                if (n < 0) break
+                sink.write(buf, 0, n); sink.flush(); total += n; onBytes(total)
+            }
+        }
+    }
+}
+
 class CountBody(private val bytes: ByteArray, private val onBytes: (Int) -> Unit) : RequestBody() {
     override fun contentType() = "application/json".toMediaType()
     override fun contentLength() = bytes.size.toLong()
@@ -223,6 +244,66 @@ class Api(private val token: String) {
 
     fun dispatch(r: Repo, wfId: Long) {
         ok("POST", "${rp(r)}/actions/workflows/$wfId/dispatches", JSONObject().put("ref", r.branch))
+    }
+
+    fun releases(r: Repo): List<Rel> {
+        val a = JSONArray(ok("GET", "${rp(r)}/releases?per_page=30"))
+        return (0 until a.length()).map {
+            val o = a.getJSONObject(it)
+            Rel(o.getLong("id"), o.getString("tag_name"), if (o.isNull("name")) "" else o.getString("name"))
+        }
+    }
+
+    private fun ensureRelease(r: Repo, tag: String): Long {
+        releases(r).firstOrNull { it.tag == tag }?.let { return it.id }
+        val o = JSONObject(ok("POST", "${rp(r)}/releases", JSONObject().put("tag_name", tag).put("name", tag)
+            .put("target_commitish", r.branch).put("draft", false).put("prerelease", false)))
+        return o.getLong("id")
+    }
+
+    private fun uniqueName(ex: Set<String>, raw: String): String {
+        val name = raw.replace(' ', '.')
+        if (name !in ex) return name
+        val dot = name.lastIndexOf('.')
+        val b = if (dot > 0) name.substring(0, dot) else name
+        val e = if (dot > 0) name.substring(dot) else ""
+        var i = 1
+        while ("$b-$i$e" in ex) i++
+        return "$b-$i$e"
+    }
+
+    fun uploadToRelease(r: Repo, tag: String, files: List<File>, prog: (Prog) -> Unit) {
+        val id = ensureRelease(r, tag)
+        val a = JSONArray(ok("GET", "${rp(r)}/releases/$id/assets?per_page=100"))
+        val existing = (0 until a.length()).map { a.getJSONObject(it).getString("name") }.toMutableSet()
+        val total = files.sumOf { it.length() }
+        val t0 = System.nanoTime()
+        var done = 0L
+        files.forEachIndexed { i, f ->
+            val name = uniqueName(existing, f.name); existing += name
+            fun rep(extra: Long) {
+                val s = (System.nanoTime() - t0) / 1e9
+                prog(Prog("${i + 1}/${files.size}  $name", done + extra, total, if (s > 0) (done + extra) / s else 0.0))
+            }
+            rep(0)
+            val enc = java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+            val req = Request.Builder()
+                .url("https://uploads.github.com/repos/${r.owner}/${r.name}/releases/$id/assets?name=$enc")
+                .header("Authorization", "Bearer $token").header("Accept", "application/vnd.github+json")
+                .post(FileBody(f) { rep(it) }).build()
+            try {
+                c.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val m = runCatching { JSONObject(resp.body?.string() ?: "").optString("message") }.getOrDefault("")
+                        throw Exception("HTTP ${resp.code} $m")
+                    }
+                }
+            } catch (e: java.io.IOException) {
+                if (RelUp.cancel) throw DlCancelled()
+                throw e
+            }
+            done += f.length(); rep(0)
+        }
     }
 
     fun uniqueFile(dir: File, base: String, ext: String): File {
