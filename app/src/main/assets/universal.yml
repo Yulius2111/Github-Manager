@@ -1,4 +1,4 @@
-name: Universal Build (auto-unzip)
+name: "app"
 on:
   push:
   workflow_dispatch:
@@ -9,27 +9,34 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Auto-extract zip di root repo
+      - name: Unzip (zip lengkap dulu, lalu zip update)
         run: |
           shopt -s nullglob
           zips=(*.zip)
           if [ ${#zips[@]} -gt 0 ]; then
+            full=(); upd=()
             for z in "${zips[@]}"; do
-              T=$(mktemp -d)
-              unzip -oq "$z" -d "$T"
-              rm -rf "$T/__MACOSX"
-              base="${z%.zip}"
-              SRC="$T"
-              if [ "$(ls -A "$T" | wc -l)" -eq 1 ] && [ -d "$T/$base" ]; then SRC="$T/$base"; fi
-              rsync -a --exclude='.git' --exclude='.github/workflows' "$SRC"/ ./
-              git rm -q -f "$z"
+              if unzip -Z1 "$z" | grep -qE '(^|/)settings\.gradle(\.kts)?$'; then full+=("$z"); else upd+=("$z"); fi
             done
+            extract() {
+              z="$1"; T=$(mktemp -d)
+              unzip -oq "$z" -d "$T"; rm -rf "$T/__MACOSX"
+              base="${z%.zip}"; SRC="$T"
+              if [ "$(ls -A "$T" | wc -l)" -eq 1 ] && [ -d "$T/$(ls -A "$T")" ]; then
+                d="$(ls -A "$T")"
+                if [ "$d" = "$base" ] || ls "$T/$d"/settings.gradle* >/dev/null 2>&1; then SRC="$T/$d"; fi
+              fi
+              rsync -a --exclude='.git' --exclude='.github/workflows' "$SRC"/ ./
+            }
+            for z in "${full[@]}" "${upd[@]}"; do echo "Ekstrak $z"; extract "$z"; done
+            for z in "${zips[@]}"; do git rm -q -f "$z"; done
             git config user.name "github-actions"
             git config user.email "actions@github.com"
             git add -A
-            git commit -m "Auto-extract zip" || true
-            git push || true
+            git commit -m "Auto-unzip" || true
+            git push
           fi
+          if compgen -G "*.zip" > /dev/null; then echo "::error::Masih ada zip tersisa di repo"; exit 1; fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -44,3 +51,13 @@ jobs:
         with:
           name: apk
           path: "**/build/outputs/apk/**/*.apk"
+      - name: Release (tab Releases)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          RUN_NO: ${{ github.run_number }}
+        run: |
+          APK=$(find . -path '*build/outputs/apk*' -name '*.apk' | head -n 1)
+          [ -n "$APK" ] || { echo "::error::APK tidak ditemukan"; exit 1; }
+          cp "$APK" "$REPO_NAME.apk"
+          gh release create "build-$RUN_NO" "$REPO_NAME.apk" --title "$REPO_NAME build $RUN_NO" --notes "APK otomatis dari workflow" --target "$(git rev-parse HEAD)"

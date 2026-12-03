@@ -1,11 +1,15 @@
 package com.example.ghmanager
 
+import android.Manifest
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
@@ -16,6 +20,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -23,54 +28,92 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 val Green = Color(0xFFC8E6C9)
+val GhGreen = Color(0xFF2DA44E)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { Surface(Modifier.fillMaxSize()) { App(this) } } }
+        if (Build.VERSION.SDK_INT >= 33)
+            registerForActivityResult(ActivityResultContracts.RequestPermission()) { }.launch(Manifest.permission.POST_NOTIFICATIONS)
+        setContent {
+            MaterialTheme(colorScheme = lightColorScheme(primary = GhGreen, secondary = GhGreen, primaryContainer = Green)) {
+                Surface(Modifier.fillMaxSize()) { App(this) }
+            }
+        }
     }
 }
+
+fun clip(ctx: Context): String =
+    ctx.getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString()?.trim() ?: ""
 
 @Composable
 fun App(ctx: Context) {
     val prefs = remember { ctx.getSharedPreferences("gh", 0) }
     var token by remember { mutableStateOf(prefs.getString("t", "") ?: "") }
     var user by remember { mutableStateOf(prefs.getString("u", "") ?: "") }
+    var settings by remember { mutableStateOf(false) }
+    fun save(t: String, u: String) { prefs.edit().putString("t", t).putString("u", u).apply(); token = t; user = u }
     if (token.isEmpty()) {
-        LoginScreen { t, u -> prefs.edit().putString("t", t).putString("u", u).apply(); token = t; user = u }
+        LoginScreen(ctx) { t, u -> save(t, u) }
+    } else if (settings) {
+        SettingsScreen(ctx, { t, u -> save(t, u); settings = false }, { prefs.edit().remove("t").remove("u").apply(); token = ""; settings = false }) { settings = false }
     } else {
         val api = remember(token) { Api(token) }
         var repo by remember { mutableStateOf<Repo?>(null) }
         val r = repo
-        if (r == null) ReposScreen(api, user, { repo = it }) { prefs.edit().remove("t").remove("u").apply(); token = "" }
+        if (r == null) ReposScreen(api, user, { loadPin(ctx, prefs) }, { repo = it }) { settings = true }
         else RepoScreen(api, r, ctx, prefs) { repo = null }
     }
 }
 
 @Composable
-fun LoginScreen(onOk: (String, String) -> Unit) {
+fun TokenForm(ctx: Context, button: String, onOk: (String, String) -> Unit) {
     var t by remember { mutableStateOf("") }
     var err by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val sc = rememberCoroutineScope()
-    Column(Modifier.fillMaxSize().padding(24.dp), Arrangement.Center) {
-        Text("GitHub Manager", style = MaterialTheme.typography.headlineMedium)
+    OutlinedTextField(t, { t = it }, Modifier.fillMaxWidth(), label = { Text("Personal Access Token") },
+        singleLine = true, visualTransformation = PasswordVisualTransformation())
+    Spacer(Modifier.height(8.dp))
+    OutlinedButton({ t = clip(ctx) }, Modifier.fillMaxWidth()) { Text("Tempel dari clipboard") }
+    Spacer(Modifier.height(8.dp))
+    Button(onClick = {
+        busy = true; err = ""
+        sc.launch {
+            try {
+                val u = withContext(Dispatchers.IO) { Api(t.trim()).login() }
+                onOk(t.trim(), u)
+            } catch (e: Exception) { err = e.message ?: "Gagal" }
+            busy = false
+        }
+    }, Modifier.fillMaxWidth(), enabled = t.isNotBlank() && !busy) { Text(if (busy) "Memeriksa..." else button) }
+    if (err.isNotEmpty()) Text(err, color = MaterialTheme.colorScheme.error)
+}
+
+@Composable
+fun LoginScreen(ctx: Context, onOk: (String, String) -> Unit) {
+    Column(Modifier.fillMaxSize().padding(28.dp), Arrangement.Center, Alignment.CenterHorizontally) {
+        Text("⌥", fontSize = 56.sp, color = GhGreen)
+        Text("Masuk ke GitHub", style = MaterialTheme.typography.headlineMedium)
         Spacer(Modifier.height(8.dp))
-        Text("Buat token di github.com/settings/tokens (classic), centang repo, workflow, dan delete_repo, lalu tempel di sini.")
+        Text("Token classic dengan izin repo, workflow, dan delete_repo (github.com/settings/tokens).", fontSize = 13.sp)
+        Spacer(Modifier.height(16.dp))
+        TokenForm(ctx, "Masuk", onOk)
+    }
+}
+
+@Composable
+fun SettingsScreen(ctx: Context, onSaved: (String, String) -> Unit, onLogout: () -> Unit, onBack: () -> Unit) {
+    BackHandler { onBack() }
+    Column(Modifier.fillMaxSize().padding(24.dp)) {
+        Text("Pengaturan", style = MaterialTheme.typography.headlineSmall)
         Spacer(Modifier.height(12.dp))
-        OutlinedTextField(t, { t = it }, Modifier.fillMaxWidth(), label = { Text("Personal Access Token") }, singleLine = true)
-        Spacer(Modifier.height(12.dp))
-        Button(onClick = {
-            busy = true; err = ""
-            sc.launch {
-                try {
-                    val u = withContext(Dispatchers.IO) { Api(t.trim()).login() }
-                    onOk(t.trim(), u)
-                } catch (e: Exception) { err = e.message ?: "Gagal" }
-                busy = false
-            }
-        }, enabled = t.isNotBlank() && !busy) { Text(if (busy) "Memeriksa..." else "Masuk") }
-        if (err.isNotEmpty()) Text(err, color = MaterialTheme.colorScheme.error)
+        Text("Ganti token GitHub", style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.height(8.dp))
+        TokenForm(ctx, "Simpan token", onSaved)
+        Spacer(Modifier.height(24.dp))
+        OutlinedButton(onLogout, Modifier.fillMaxWidth()) { Text("Keluar akun") }
+        TextButton(onBack) { Text("Kembali") }
     }
 }
 
@@ -93,9 +136,9 @@ fun NameDialog(title: String, init: String, showPriv: Boolean, onDismiss: () -> 
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun ReposScreen(api: Api, user: String, onOpen: (Repo) -> Unit, onLogout: () -> Unit) {
+fun ReposScreen(api: Api, user: String, pinText: () -> String, onOpen: (Repo) -> Unit, onSettings: () -> Unit) {
     var repos by remember { mutableStateOf(listOf<Repo>()) }
-    var msg by remember { mutableStateOf("Memuat...") }
+    var msg by remember { mutableStateOf("") }
     var tick by remember { mutableStateOf(0) }
     var create by remember { mutableStateOf(false) }
     var selR by remember { mutableStateOf<Repo?>(null) }
@@ -105,13 +148,13 @@ fun ReposScreen(api: Api, user: String, onOpen: (Repo) -> Unit, onLogout: () -> 
     BackHandler(enabled = selR != null) { selR = null }
     fun act(f: () -> Unit) {
         sc.launch {
-            try { msg = "Bekerja..."; withContext(Dispatchers.IO) { f() }; selR = null; tick++ }
+            try { msg = "Bekerja..."; withContext(Dispatchers.IO) { f() }; msg = "Selesai" }
             catch (e: Exception) { msg = e.message ?: "Gagal" }
+            selR = null; tick++
         }
     }
     LaunchedEffect(tick) {
-        try { repos = withContext(Dispatchers.IO) { api.repos() }; msg = "${repos.size} repository · tahan untuk rename/hapus" }
-        catch (e: Exception) { msg = e.message ?: "Gagal" }
+        try { repos = withContext(Dispatchers.IO) { api.repos() } } catch (e: Exception) { msg = e.message ?: "Gagal" }
     }
     Column(Modifier.fillMaxSize().padding(16.dp)) {
         val s = selR
@@ -122,7 +165,7 @@ fun ReposScreen(api: Api, user: String, onOpen: (Repo) -> Unit, onLogout: () -> 
                 Spacer(Modifier.width(8.dp))
                 OutlinedButton({ tick++ }) { Text("Muat ulang") }
                 Spacer(Modifier.width(8.dp))
-                TextButton(onLogout) { Text("Keluar") }
+                TextButton(onSettings) { Text("Pengaturan") }
             }
         } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -132,7 +175,8 @@ fun ReposScreen(api: Api, user: String, onOpen: (Repo) -> Unit, onLogout: () -> 
                 TextButton({ selR = null }) { Text("✕") }
             }
         }
-        Text(msg, fontSize = 12.sp)
+        Text("${repos.size} repository · tahan untuk rename/hapus", fontSize = 12.sp)
+        if (msg.isNotEmpty()) Text(msg, fontSize = 12.sp)
         LazyColumn {
             items(repos) { r ->
                 Card(Modifier.fillMaxWidth().padding(vertical = 4.dp).combinedClickable(
@@ -145,7 +189,11 @@ fun ReposScreen(api: Api, user: String, onOpen: (Repo) -> Unit, onLogout: () -> 
             }
         }
     }
-    if (create) NameDialog("Repo baru", "", true, { create = false }) { n, p -> create = false; act { api.createRepo(n, p) } }
+    if (create) NameDialog("Repo baru", "", true, { create = false }) { n, p ->
+        create = false
+        val wf = pinText()
+        act { api.createRepo(n, p, wf) }
+    }
     ren?.let { r -> NameDialog("Rename", r.name, false, { ren = null }) { n, _ -> ren = null; act { api.rename(r, n) } } }
     del?.let { r ->
         AlertDialog(onDismissRequest = { del = null }, title = { Text("Hapus ${r.name}?") },

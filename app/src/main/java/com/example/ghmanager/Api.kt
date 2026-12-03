@@ -1,5 +1,7 @@
 package com.example.ghmanager
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.util.Base64
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -11,12 +13,21 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
-import java.util.zip.ZipInputStream
 
 data class Repo(val owner: String, val name: String, val priv: Boolean, val branch: String)
 data class Item(val name: String, val dir: Boolean, val path: String)
-data class Run(val id: Long, val number: Int, val status: String, val conclusion: String, val title: String)
+data class Run(val id: Long, val number: Int, val status: String, val conclusion: String, val title: String,
+               val branch: String, val start: Long, val end: Long)
 data class Prog(val name: String, val done: Long, val total: Long, val speed: Double)
+
+fun loadPin(ctx: Context, prefs: SharedPreferences): String =
+    prefs.getString("pin", null) ?: ctx.assets.open("universal.yml").bufferedReader().readText()
+
+fun withName(yml: String, name: String): String {
+    val line = "name: \"" + name + "\""
+    val re = Regex("(?m)^name:.*$")
+    return if (re.containsMatchIn(yml)) re.replaceFirst(yml, Regex.escapeReplacement(line)) else line + "\n" + yml
+}
 
 class CountBody(private val bytes: ByteArray, private val onBytes: (Int) -> Unit) : RequestBody() {
     override fun contentType() = "application/json".toMediaType()
@@ -76,8 +87,19 @@ class Api(private val token: String) {
         return out
     }
 
-    fun createRepo(name: String, priv: Boolean) {
-        ok("POST", "/user/repos", JSONObject().put("name", name).put("private", priv).put("auto_init", true))
+    fun createRepo(name: String, priv: Boolean, wf: String) {
+        val o = JSONObject(ok("POST", "/user/repos", JSONObject().put("name", name).put("private", priv).put("auto_init", true)))
+        val repo = Repo(o.getJSONObject("owner").getString("login"), o.getString("name"),
+            o.getBoolean("private"), o.optString("default_branch", "main"))
+        for (i in 0 until 4) {
+            try {
+                putFile(repo, ".github/workflows/${repo.name}.yml", withName(wf, repo.name), "Tambah workflow")
+                return
+            } catch (e: Exception) {
+                if (i == 3) throw Exception("Repo dibuat, tapi workflow gagal: ${e.message}")
+                Thread.sleep(1500)
+            }
+        }
     }
 
     fun rename(r: Repo, newName: String) { ok("PATCH", rp(r), JSONObject().put("name", newName)) }
@@ -179,13 +201,18 @@ class Api(private val token: String) {
         commitTree(r, head, tree, msg)
     }
 
+    private fun ms(o: JSONObject, k: String): Long =
+        if (o.isNull(k)) 0L else java.time.Instant.parse(o.getString(k)).toEpochMilli()
+
     fun runs(r: Repo): List<Run> {
         val a = JSONObject(ok("GET", "${rp(r)}/actions/runs?per_page=15")).getJSONArray("workflow_runs")
         return (0 until a.length()).map {
             val o = a.getJSONObject(it)
+            val st = ms(o, "run_started_at").let { t -> if (t == 0L) ms(o, "created_at") else t }
             Run(o.getLong("id"), o.getInt("run_number"), o.getString("status"),
                 if (o.isNull("conclusion")) "" else o.getString("conclusion"),
-                if (o.isNull("display_title")) "" else o.getString("display_title"))
+                if (o.isNull("display_title")) "" else o.getString("display_title"),
+                if (o.isNull("head_branch")) "" else o.getString("head_branch"), st, ms(o, "updated_at"))
         }
     }
 
@@ -198,26 +225,55 @@ class Api(private val token: String) {
         ok("POST", "${rp(r)}/actions/workflows/$wfId/dispatches", JSONObject().put("ref", r.branch))
     }
 
-    fun downloadApk(r: Repo, runId: Long, dest: File): File? {
+    fun uniqueFile(dir: File, base: String, ext: String): File {
+        dir.mkdirs()
+        var f = File(dir, "$base.$ext"); var i = 1
+        while (f.exists()) { f = File(dir, "$base ($i).$ext"); i++ }
+        return f
+    }
+
+    fun downloadApk(r: Repo, runId: Long, tmp: File, outDir: File, base: String, onProg: (Long, Long) -> Unit): File? {
         val arts = JSONObject(ok("GET", "${rp(r)}/actions/runs/$runId/artifacts")).getJSONArray("artifacts")
         if (arts.length() == 0) return null
-        val id = arts.getJSONObject(0).getLong("id")
-        val req = Request.Builder().url("https://api.github.com${rp(r)}/actions/artifacts/$id/zip")
-            .header("Authorization", "Bearer $token").build()
-        c.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
-            ZipInputStream(resp.body!!.byteStream()).use { z ->
-                var e = z.nextEntry
-                while (e != null) {
-                    if (e.name.endsWith(".apk")) {
-                        dest.parentFile?.mkdirs()
-                        dest.outputStream().use { z.copyTo(it) }
-                        return dest
+        val art = arts.getJSONObject(0)
+        val total = art.optLong("size_in_bytes", 0L)
+        val url = "https://api.github.com${rp(r)}/actions/artifacts/${art.getLong("id")}/zip"
+        tmp.delete()
+        var have = 0L
+        var finished = false
+        while (!finished) {
+            if (Dl.cancel) throw DlCancelled()
+            if (Dl.pause) { Thread.sleep(200); continue }
+            val rb = Request.Builder().url(url).header("Authorization", "Bearer $token")
+            if (have > 0) rb.header("Range", "bytes=$have-")
+            c.newCall(rb.build()).execute().use { resp ->
+                if (resp.code == 416) { finished = true; return@use }
+                if (!resp.isSuccessful) throw Exception("HTTP ${resp.code}")
+                val append = resp.code == 206 && have > 0
+                if (!append) have = 0
+                java.io.FileOutputStream(tmp, append).use { out ->
+                    val inp = resp.body!!.byteStream()
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        if (Dl.cancel) throw DlCancelled()
+                        if (Dl.pause) break
+                        val n = inp.read(buf)
+                        if (n < 0) { finished = true; break }
+                        out.write(buf, 0, n); have += n; onProg(have, total)
                     }
-                    e = z.nextEntry
                 }
             }
         }
-        return null
+        var result: File? = null
+        java.util.zip.ZipFile(tmp).use { z ->
+            val e = z.entries().asSequence().firstOrNull { it.name.endsWith(".apk") }
+            if (e != null) {
+                val dest = uniqueFile(outDir, base, "apk")
+                z.getInputStream(e).use { i -> dest.outputStream().use { o -> i.copyTo(o) } }
+                result = dest
+            }
+        }
+        tmp.delete()
+        return result
     }
 }
